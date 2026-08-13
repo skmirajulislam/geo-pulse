@@ -1,8 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { io } from "socket.io-client";
 import { MessageCircle, X, Plus, LogOut, Send, Trash2, UserX } from "lucide-react";
-import { BACKEND_URL, createChatRoom, fetchChatRooms } from "../services/api";
+import { BACKEND_URL, fetchChatRooms } from "../services/api";
 import "./component-css/RoomChatPopup.css";
+
+const USERNAME_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]{2,23}$/;
+const isValidUsername = (value) => USERNAME_PATTERN.test(String(value || "").trim());
+const USERNAME_HINT = "Name must start with a letter and be 3-24 chars (letters, numbers, _, ., -).";
 
 const buildSystemMessage = (text) => ({
   id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -116,6 +120,10 @@ export default function RoomChatPopup() {
       setError("Enter your name before joining a room");
       return;
     }
+    if (!isValidUsername(joinName)) {
+      setError(USERNAME_HINT);
+      return;
+    }
 
     socketRef.current.emit(
       "chat:join",
@@ -145,24 +153,22 @@ export default function RoomChatPopup() {
         setError("Room name and your name are required");
         return;
       }
-
-      const room = await createChatRoom({
-        roomName: createForm.roomName.trim(),
-        topic: createForm.topic.trim(),
-        ownerName: createForm.ownerName.trim(),
-      });
+      if (!isValidUsername(createForm.ownerName)) {
+        setError(USERNAME_HINT);
+        return;
+      }
 
       if (!socketRef.current) return;
       socketRef.current.emit(
-        "chat:join",
+        "chat:create-and-join",
         {
-          roomId: room.id,
-          userId: room.owner.userId,
-          username: room.owner.username,
+          roomName: createForm.roomName.trim(),
+          topic: createForm.topic.trim(),
+          ownerName: createForm.ownerName.trim(),
         },
         (ack) => {
           if (!ack?.ok) {
-            setError(ack?.error || "Unable to join new room");
+            setError(ack?.error || "Unable to create room");
             return;
           }
           setSession({

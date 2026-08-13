@@ -15,6 +15,32 @@ const EDGE_LABELS = {
 
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
+const makeRegion = (event) => {
+  const raw = event.sources?.[0]?.region || event.country || 'Global';
+  return String(raw).trim() || 'Global';
+};
+
+const tokenize = (text = '') => {
+  return String(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((token) => token.length >= 4)
+    .slice(0, 24);
+};
+
+const jaccard = (aTokens, bTokens) => {
+  if (!aTokens.length || !bTokens.length) return 0;
+  const a = new Set(aTokens);
+  const b = new Set(bTokens);
+  let inter = 0;
+  a.forEach((token) => {
+    if (b.has(token)) inter += 1;
+  });
+  const union = a.size + b.size - inter;
+  return union ? inter / union : 0;
+};
+
 export default function EventGraph({ isOpen, onClose, allEvents = [] }) {
   const canvasRef = useRef(null);
   const wrapperRef = useRef(null);
@@ -22,7 +48,16 @@ export default function EventGraph({ isOpen, onClose, allEvents = [] }) {
   const nodesRef = useRef([]);
   const edgesRef = useRef([]);
   const transformRef = useRef({ x: 0, y: 0, k: 1 });
-  const pointerRef = useRef({ isDown: false, moved: false, startX: 0, startY: 0, originX: 0, originY: 0 });
+  const pointerRef = useRef({
+    isDown: false,
+    moved: false,
+    mode: 'pan',
+    startX: 0,
+    startY: 0,
+    originX: 0,
+    originY: 0,
+    downNodeId: null,
+  });
 
   const [graphData, setGraphData] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -41,38 +76,79 @@ export default function EventGraph({ isOpen, onClose, allEvents = [] }) {
         return;
       }
 
-      const nodes = allEvents.slice(0, 45).map((event) => ({
-        id: event.id,
-        label: event.title?.substring(0, 46) || 'Untitled event',
-        title: event.title || 'Untitled event',
-        description: event.description || 'No description available.',
-        category: event.category,
-        country: event.country,
-        intensity: event.severity || event.intensity || 3,
-        timestamp: event.timestamp,
-        source: event.sources?.[0]?.name || 'Unknown source',
-        sourceRegion: event.sources?.[0]?.region || 'Global',
-        url: event.sources?.[0]?.url,
-      }));
+      const nodes = allEvents.slice(0, 45).map((event) => {
+        const titleTokens = tokenize(event.title || '');
+        const descTokens = tokenize(event.description || '');
+        return {
+          id: event.id,
+          label: event.title?.substring(0, 46) || 'Untitled event',
+          title: event.title || 'Untitled event',
+          description: event.description || 'No description available.',
+          category: event.category,
+          country: event.country,
+          intensity: event.severity || event.intensity || 3,
+          timestamp: event.timestamp,
+          source: event.sources?.[0]?.name || 'Unknown source',
+          sourceRegion: makeRegion(event),
+          url: event.sources?.[0]?.url,
+          _tokens: [...titleTokens, ...descTokens].slice(0, 30),
+        };
+      });
 
-      const edges = [];
+      const candidateEdges = [];
       for (let i = 0; i < nodes.length; i += 1) {
         for (let j = i + 1; j < nodes.length; j += 1) {
           const sameCountry = nodes[i].country && nodes[i].country === nodes[j].country;
           const sameRegion = nodes[i].sourceRegion && nodes[i].sourceRegion === nodes[j].sourceRegion;
           const sameCategory = nodes[i].category && nodes[i].category === nodes[j].category;
-          if (!sameCountry && !sameRegion && !sameCategory) continue;
 
-          edges.push({
+          const semantic = jaccard(nodes[i]._tokens, nodes[j]._tokens);
+          const semanticRelated = semantic >= 0.17;
+          if (!sameCountry && !sameRegion && !sameCategory && !semanticRelated) continue;
+
+          const label = sameCountry
+            ? 'linked_to'
+            : sameCategory
+              ? 'affects'
+              : sameRegion
+                ? 'responds_to'
+                : 'causes';
+
+          const strength = sameCountry
+            ? 1
+            : sameCategory
+              ? 0.82
+              : sameRegion
+                ? 0.7
+                : 0.62;
+
+          candidateEdges.push({
             source: nodes[i].id,
             target: nodes[j].id,
-            label: sameCountry ? 'linked_to' : sameCategory ? 'affects' : 'responds_to',
-            strength: sameCountry ? 1 : 0.65,
+            label,
+            strength,
+            score: (sameCountry ? 0.35 : 0) + (sameCategory ? 0.25 : 0) + (sameRegion ? 0.2 : 0) + semantic,
           });
         }
       }
 
-      setGraphData({ nodes, edges: edges.slice(0, 90) });
+      const perNodeLimit = 3;
+      const keptByNode = new Map();
+      const edges = [];
+      candidateEdges
+        .sort((a, b) => b.score - a.score)
+        .forEach((edge) => {
+          const srcCount = keptByNode.get(edge.source) || 0;
+          const tgtCount = keptByNode.get(edge.target) || 0;
+          if (srcCount >= perNodeLimit || tgtCount >= perNodeLimit) return;
+          edges.push(edge);
+          keptByNode.set(edge.source, srcCount + 1);
+          keptByNode.set(edge.target, tgtCount + 1);
+        });
+
+      const sanitizedNodes = nodes.map(({ _tokens, ...rest }) => rest);
+
+      setGraphData({ nodes: sanitizedNodes, edges: edges.slice(0, 70) });
       setLoading(false);
     }, 300);
   }, [allEvents]);
@@ -102,6 +178,11 @@ export default function EventGraph({ isOpen, onClose, allEvents = [] }) {
     }
     return null;
   }, [toGraphPoint]);
+
+  const findNodeById = useCallback((nodeId) => {
+    if (!nodeId) return null;
+    return nodesRef.current.find((node) => node.id === nodeId) || null;
+  }, []);
 
   const draw = useCallback((ctx, nodes, edges, width, height) => {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -206,12 +287,17 @@ export default function EventGraph({ isOpen, onClose, allEvents = [] }) {
     const simulation = d3Force.forceSimulation(nodes)
       .force('charge', d3Force.forceManyBody().strength(-280))
       .force('center', d3Force.forceCenter(width / 2, height / 2))
-      .force('link', d3Force.forceLink(edges).id((node) => node.id).distance(145).strength(0.45))
-      .force('collision', d3Force.forceCollide().radius(42))
-      .on('tick', () => draw(ctx, nodes, edges, width, height));
+      .force('link', d3Force.forceLink(edges).id((node) => node.id).distance(120).strength(0.4))
+      .force('collision', d3Force.forceCollide().radius((node) => 20 + (node.intensity || 4) * 2));
+
+    for (let i = 0; i < 220; i += 1) simulation.tick();
+    simulation.stop();
+    draw(ctx, nodes, edges, width, height);
 
     simulationRef.current = simulation;
-    return () => simulation.stop();
+    return () => {
+      simulation.stop();
+    };
   }, [graphData, draw]);
 
   const zoomBy = useCallback((delta) => {
@@ -219,24 +305,37 @@ export default function EventGraph({ isOpen, onClose, allEvents = [] }) {
   }, []);
 
   const handlePointerDown = useCallback((event) => {
+    const hitNode = findNodeAt(event.clientX, event.clientY);
     pointerRef.current = {
       isDown: true,
       moved: false,
+      mode: hitNode ? 'node' : 'pan',
       startX: event.clientX,
       startY: event.clientY,
       originX: transformRef.current.x,
       originY: transformRef.current.y,
+      downNodeId: hitNode?.id || null,
     };
-  }, []);
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    if (hitNode) setHoveredNode(hitNode);
+  }, [findNodeAt]);
 
   const handlePointerMove = useCallback((event) => {
     const hitNode = findNodeAt(event.clientX, event.clientY);
     setHoveredNode(hitNode);
 
     if (!pointerRef.current.isDown) return;
+    if (pointerRef.current.mode !== 'pan') return;
+
     const deltaX = event.clientX - pointerRef.current.startX;
     const deltaY = event.clientY - pointerRef.current.startY;
-    if (Math.abs(deltaX) + Math.abs(deltaY) > 4) pointerRef.current.moved = true;
+
+    // Do not pan on tiny pointer jitter during clicks.
+    if (!pointerRef.current.moved) {
+      if (Math.abs(deltaX) + Math.abs(deltaY) <= 6) return;
+      pointerRef.current.moved = true;
+    }
+
     setTransform((current) => ({
       ...current,
       x: pointerRef.current.originX + deltaX,
@@ -245,10 +344,28 @@ export default function EventGraph({ isOpen, onClose, allEvents = [] }) {
   }, [findNodeAt]);
 
   const handlePointerUp = useCallback((event) => {
+    event.currentTarget.releasePointerCapture?.(event.pointerId);
     const wasDrag = pointerRef.current.moved;
+    const mode = pointerRef.current.mode;
+    const downNodeId = pointerRef.current.downNodeId;
     pointerRef.current.isDown = false;
-    if (!wasDrag) setSelectedNode(findNodeAt(event.clientX, event.clientY));
-  }, [findNodeAt]);
+    if (wasDrag || mode !== 'node') return;
+
+    const hitNode = findNodeAt(event.clientX, event.clientY);
+    if (hitNode && hitNode.id === downNodeId) {
+      setSelectedNode(hitNode);
+      return;
+    }
+
+    // If pointer-up misses by a few pixels, keep selection on the originally clicked node.
+    const downNode = findNodeById(downNodeId);
+    if (downNode) {
+      setSelectedNode(downNode);
+      return;
+    }
+
+    setSelectedNode(null);
+  }, [findNodeAt, findNodeById]);
 
   const handleWheel = useCallback((event) => {
     event.preventDefault();

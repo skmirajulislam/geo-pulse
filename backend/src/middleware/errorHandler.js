@@ -15,6 +15,10 @@ const formatErrorResponse = (err, statusCode = 500) => {
 
 // Global error handler middleware (attach to app LAST)
 const globalErrorHandler = (err, req, res, next) => {
+	if (res.headersSent || res.writableEnded) {
+		return next(err);
+	}
+
 	const start = Date.now();
 	let statusCode = err.statusCode || err.status || 500;
 
@@ -56,14 +60,20 @@ const globalErrorHandler = (err, req, res, next) => {
 
 // Timeout error handler
 const timeoutHandler = (timeout = 30000) => (req, res, next) => {
+	req.timedout = false;
+
 	const timeoutId = setTimeout(() => {
+		if (res.headersSent || res.writableEnded || req.timedout) return;
+		req.timedout = true;
 		const err = new Error(`Request timeout after ${timeout}ms`);
 		err.statusCode = 504;
 		err.name = "TimeoutError";
 		next(err);
 	}, timeout);
 
-	res.on("finish", () => clearTimeout(timeoutId));
+	const clear = () => clearTimeout(timeoutId);
+	res.on("finish", clear);
+	res.on("close", clear);
 	next();
 };
 

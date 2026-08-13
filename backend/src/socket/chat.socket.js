@@ -1,11 +1,13 @@
 const {
 	getRooms,
+	createRoom,
 	joinRoom,
 	leaveRoom,
 	kickUser,
 	deleteRoom,
 	markRoomInteraction,
 	cleanupInactiveRooms,
+	reconcilePresenceBySockets,
 	getRoomById,
 } = require("../db/chatRooms.repository");
 const logger = require("../utils/logger");
@@ -14,6 +16,14 @@ const ROOM_PREFIX = "chat-room:";
 const USER_SOCKET_MAP = new Map();
 
 const roomChannel = (roomId) => `${ROOM_PREFIX}${roomId}`;
+
+const removeRoomFromSocketMap = (roomId) => {
+	for (const [socketId, entries] of USER_SOCKET_MAP.entries()) {
+		const filtered = entries.filter((entry) => entry.roomId !== roomId);
+		if (!filtered.length) USER_SOCKET_MAP.delete(socketId);
+		else USER_SOCKET_MAP.set(socketId, filtered);
+	}
+};
 
 const normalizeMessage = (text) => {
 	const value = (text || "").trim();
@@ -60,7 +70,7 @@ exports.registerChatSocket = (io) => {
 	io.on("connection", (socket) => {
 		logger.info(`Socket connected: ${socket.id}`, "chat.socket");
 
-		socket.on("chat:rooms:get", async (_, ack = () => {}) => {
+		socket.on("chat:rooms:get", async (_, ack = () => { }) => {
 			try {
 				const rooms = await getRooms();
 				ack({ ok: true, rooms });
@@ -69,7 +79,7 @@ exports.registerChatSocket = (io) => {
 			}
 		});
 
-		socket.on("chat:join", async (payload = {}, ack = () => {}) => {
+		socket.on("chat:join", async (payload = {}, ack = () => { }) => {
 			try {
 				const { roomId, username, userId } = payload;
 				const joined = await joinRoom({ roomId, username, userId, socketId: socket.id });
@@ -90,29 +100,75 @@ exports.registerChatSocket = (io) => {
 			}
 		});
 
-		socket.on("chat:leave", async (payload = {}, ack = () => {}) => {
+		socket.on("chat:create-and-join", async (payload = {}, ack = () => { }) => {
+			let room = null;
+			try {
+				const { roomName, topic, ownerName } = payload;
+				room = await createRoom({ roomName, topic, ownerName });
+
+				const joined = await joinRoom({
+					roomId: room.id,
+					userId: room.owner.userId,
+					username: room.owner.username,
+					socketId: socket.id,
+				});
+
+				socket.join(roomChannel(room.id));
+				attachSocketUser(socket.id, room.id, joined.member.userId);
+
+				io.to(roomChannel(room.id)).emit("chat:presence", {
+					type: "join",
+					room: joined.room,
+					user: joined.member,
+				});
+				await emitRoomsUpdated(io);
+
+				ack({ ok: true, room: joined.room, user: joined.member });
+			} catch (err) {
+				if (room?.id && room?.owner?.userId) {
+					try {
+						await deleteRoom({ roomId: room.id, ownerUserId: room.owner.userId });
+						removeRoomFromSocketMap(room.id);
+					} catch (rollbackErr) {
+						logger.error(`Room rollback failed: ${rollbackErr.message}`, "chat.socket");
+					}
+				}
+				ack({ ok: false, error: err.message || "Failed to create room" });
+			}
+		});
+
+		socket.on("chat:leave", async (payload = {}, ack = () => { }) => {
 			try {
 				const { roomId, userId } = payload;
-				const room = await leaveRoom({ roomId, userId, socketId: socket.id });
+				const result = await leaveRoom({ roomId, userId, socketId: socket.id });
 				detachSocketUser(socket.id, roomId, userId);
 				socket.leave(roomChannel(roomId));
 
-				if (room) {
+				if (result?.roomDeleted) {
+					io.to(roomChannel(roomId)).emit("chat:room-deleted", {
+						roomId,
+						reason: "Room closed because owner left",
+					});
+					removeRoomFromSocketMap(roomId);
+				} else if (result?.room) {
 					io.to(roomChannel(roomId)).emit("chat:presence", {
 						type: "leave",
-						room,
-						user: { userId },
+						room: result.room,
+						user: {
+							userId: result.removedMember?.userId || userId,
+							username: result.removedMember?.username,
+						},
 					});
 				}
 				await emitRoomsUpdated(io);
 
-				ack({ ok: true, room });
+				ack({ ok: true, room: result?.room || null, roomDeleted: Boolean(result?.roomDeleted) });
 			} catch (err) {
 				ack({ ok: false, error: err.message || "Failed to leave room" });
 			}
 		});
 
-		socket.on("chat:send", async (payload = {}, ack = () => {}) => {
+		socket.on("chat:send", async (payload = {}, ack = () => { }) => {
 			try {
 				const { roomId, userId, username, message } = payload;
 				const content = normalizeMessage(message);
@@ -142,7 +198,7 @@ exports.registerChatSocket = (io) => {
 			}
 		});
 
-		socket.on("chat:kick", async (payload = {}, ack = () => {}) => {
+		socket.on("chat:kick", async (payload = {}, ack = () => { }) => {
 			try {
 				const { roomId, ownerUserId, targetUserId } = payload;
 				const result = await kickUser({ roomId, ownerUserId, targetUserId });
@@ -168,7 +224,7 @@ exports.registerChatSocket = (io) => {
 			}
 		});
 
-		socket.on("chat:delete-room", async (payload = {}, ack = () => {}) => {
+		socket.on("chat:delete-room", async (payload = {}, ack = () => { }) => {
 			try {
 				const { roomId, ownerUserId } = payload;
 				const removed = await deleteRoom({ roomId, ownerUserId });
@@ -181,11 +237,7 @@ exports.registerChatSocket = (io) => {
 					roomId,
 					reason: "Deleted by owner",
 				});
-				for (const [socketId, entries] of USER_SOCKET_MAP.entries()) {
-					const filtered = entries.filter((entry) => entry.roomId !== roomId);
-					if (!filtered.length) USER_SOCKET_MAP.delete(socketId);
-					else USER_SOCKET_MAP.set(socketId, filtered);
-				}
+				removeRoomFromSocketMap(roomId);
 				await emitRoomsUpdated(io);
 
 				ack({ ok: true, roomId });
@@ -200,16 +252,25 @@ exports.registerChatSocket = (io) => {
 
 			for (const entry of entries) {
 				try {
-					const room = await leaveRoom({
+					const result = await leaveRoom({
 						roomId: entry.roomId,
 						userId: entry.userId,
 						socketId: socket.id,
 					});
-					if (room) {
+					if (result?.roomDeleted) {
+						io.to(roomChannel(entry.roomId)).emit("chat:room-deleted", {
+							roomId: entry.roomId,
+							reason: "Room closed because owner disconnected",
+						});
+						removeRoomFromSocketMap(entry.roomId);
+					} else if (result?.room) {
 						io.to(roomChannel(entry.roomId)).emit("chat:presence", {
 							type: "leave",
-							room,
-							user: { userId: entry.userId },
+							room: result.room,
+							user: {
+								userId: result.removedMember?.userId || entry.userId,
+								username: result.removedMember?.username,
+							},
 						});
 					}
 				} catch (err) {
@@ -237,11 +298,7 @@ exports.startInactiveRoomCleanup = (io) => {
 					roomId: room.id,
 					reason: "Room removed due to inactivity",
 				});
-				for (const [socketId, entries] of USER_SOCKET_MAP.entries()) {
-					const filtered = entries.filter((entry) => entry.roomId !== room.id);
-					if (!filtered.length) USER_SOCKET_MAP.delete(socketId);
-					else USER_SOCKET_MAP.set(socketId, filtered);
-				}
+				removeRoomFromSocketMap(room.id);
 			}
 			await emitRoomsUpdated(io);
 			logger.info(`Removed ${removedRooms.length} inactive chat room(s)`, "chat.socket");
@@ -249,4 +306,48 @@ exports.startInactiveRoomCleanup = (io) => {
 			logger.error(`Inactive room cleanup failed: ${err.message}`, "chat.socket");
 		}
 	}, cleanupMs);
+};
+
+exports.startPresenceAudit = (io) => {
+	const auditSeconds = Number(process.env.CHAT_PRESENCE_AUDIT_SECONDS || 20);
+	const auditMs = Math.max(5, auditSeconds) * 1000;
+
+	setInterval(async () => {
+		try {
+			const onlineSocketIds = Array.from(io.sockets.sockets.keys());
+			const result = await reconcilePresenceBySockets({ onlineSocketIds });
+
+			for (const room of result.deletedRooms || []) {
+				io.to(roomChannel(room.id)).emit("chat:room-deleted", {
+					roomId: room.id,
+					reason: "Room closed because owner is offline",
+				});
+				removeRoomFromSocketMap(room.id);
+			}
+
+			for (const cleaned of result.cleanedRooms || []) {
+				if (!cleaned?.room) continue;
+				for (const member of cleaned.removedMembers || []) {
+					if (member?.socketId) {
+						detachSocketUser(member.socketId, cleaned.room.id, member.userId);
+					}
+					io.to(roomChannel(cleaned.room.id)).emit("chat:presence", {
+						type: "leave",
+						room: cleaned.room,
+						user: { userId: member.userId, username: member.username },
+					});
+				}
+			}
+
+			if ((result.deletedRooms || []).length || (result.cleanedRooms || []).length) {
+				await emitRoomsUpdated(io);
+				logger.info(
+					`Presence audit pruned rooms=${(result.deletedRooms || []).length}, users=${(result.cleanedRooms || []).reduce((sum, room) => sum + (room.removedMembers?.length || 0), 0)}`,
+					"chat.socket"
+				);
+			}
+		} catch (err) {
+			logger.error(`Presence audit failed: ${err.message}`, "chat.socket");
+		}
+	}, auditMs);
 };

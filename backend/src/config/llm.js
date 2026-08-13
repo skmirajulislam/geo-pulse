@@ -27,7 +27,11 @@ const groqKeys = rawGroqKeys.split(",").map(k => k.trim()).filter(isUsableApiKey
 const geminiKeys = rawGeminiKeys.split(",").map(k => k.trim()).filter(isUsableApiKey);
 
 const GROQ_MODEL = process.env.LLM_MODEL || "llama-3.3-70b-versatile";
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.0-flash";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const GEMINI_MODEL_FALLBACKS = (process.env.GEMINI_MODEL_FALLBACKS || "gemini-2.5-flash,gemini-2.5-flash-lite")
+	.split(",")
+	.map((model) => model.trim())
+	.filter(Boolean);
 const LLM_TIMEOUT = Number(process.env.LLM_TIMEOUT || 30000);
 const KEY_USAGE_SWITCH_THRESHOLD = Number(process.env.LLM_KEY_USAGE_SWITCH_THRESHOLD || 0.8);
 
@@ -134,6 +138,17 @@ const updateKeyUsageFromHeaders = (poolObject, headers) => {
 	}
 };
 
+const isModelUnavailableError = (err) => {
+	const status = err?.status || err?.response?.status;
+	const msg = String(err?.message || "").toLowerCase();
+	return (
+		status === 404 && (
+			msg.includes("model") &&
+			(msg.includes("no longer available") || msg.includes("not found") || msg.includes("unsupported"))
+		)
+	);
+};
+
 /**
  * Iterates through a specific provider pool (e.g. groq or gemini) and returning the first healthy key.
  * Advances the round-robin index.
@@ -182,13 +197,7 @@ const callGroq = async (poolObject, messages, { maxTokens = 2048, temperature = 
 
 // ---------- GEMINI CALL ----------
 const callGemini = async (poolObject, messages, { maxTokens = 2048, temperature = 0.3 } = {}) => {
-	const model = poolObject.client.getGenerativeModel({
-		model: poolObject.model,
-		generationConfig: {
-			maxOutputTokens: maxTokens,
-			temperature,
-		},
-	});
+	const modelCandidates = [poolObject.model, ...GEMINI_MODEL_FALLBACKS.filter((m) => m !== poolObject.model)];
 
 	// Convert OpenAI-style messages to Gemini format
 	const systemMsg = messages.find((m) => m.role === "system");
@@ -199,21 +208,54 @@ const callGemini = async (poolObject, messages, { maxTokens = 2048, temperature 
 			parts: [{ text: m.content }],
 		}));
 
-	const chat = model.startChat({
-		history: chatMessages.slice(0, -1),
-		systemInstruction: systemMsg ? { parts: [{ text: systemMsg.content }] } : undefined,
-	});
-
 	const lastMsg = chatMessages[chatMessages.length - 1];
-	const result = await chat.sendMessage(lastMsg.parts[0].text);
-	const text = result.response.text();
+	let lastError = null;
 
-	return {
-		content: text || "",
-		provider: poolObject.provider,
-		model: poolObject.model,
-		id: poolObject.id,
-	};
+	for (const modelName of modelCandidates) {
+		try {
+			const model = poolObject.client.getGenerativeModel({
+				model: modelName,
+				generationConfig: {
+					maxOutputTokens: maxTokens,
+					temperature,
+				},
+			});
+
+			const chat = model.startChat({
+				history: chatMessages.slice(0, -1),
+				systemInstruction: systemMsg ? { parts: [{ text: systemMsg.content }] } : undefined,
+			});
+
+			const result = await chat.sendMessage(lastMsg.parts[0].text);
+			const text = result.response.text();
+
+			if (poolObject.model !== modelName) {
+				logger.warn(
+					`[llm-pool] ${poolObject.id} switched Gemini model ${poolObject.model} -> ${modelName}`,
+					"llm"
+				);
+				poolObject.model = modelName;
+			}
+
+			return {
+				content: text || "",
+				provider: poolObject.provider,
+				model: modelName,
+				id: poolObject.id,
+			};
+		} catch (err) {
+			lastError = err;
+			if (!isModelUnavailableError(err)) {
+				throw err;
+			}
+			logger.warn(
+				`[llm-pool] ${poolObject.id} model ${modelName} unavailable; trying next Gemini model`,
+				"llm"
+			);
+		}
+	}
+
+	throw lastError || new Error("Gemini request failed");
 };
 
 // ---------- MAIN ENTRY POINT ----------
@@ -239,11 +281,11 @@ const chat = async (messages, opts = {}) => {
 	}
 
 	const errors = [];
-	
+
 	// 1. Try Groq Pool
 	let groqIndexRef = { value: currentGroqIndex };
 	let groqHealthy;
-	
+
 	while ((groqHealthy = getHealthyKey(pool.groq, groqIndexRef)) !== null) {
 		currentGroqIndex = groqIndexRef.value; // Store the advanced index state globally
 		try {
@@ -289,7 +331,23 @@ const chat = async (messages, opts = {}) => {
 
 	// 3. All pools exhausted
 	const msg = errors.map((e) => `${e.id}: ${e.error}`).join("; ");
-	throw new Error(`All LLM providers completely exhausted — ${msg}`);
+	const allAuthFailures = errors.length > 0 && errors.every((e) => {
+		const text = String(e.error || "").toLowerCase();
+		return (
+			text.includes("invalid api key") ||
+			text.includes("api key not valid") ||
+			text.includes("api_key_invalid") ||
+			text.includes("authentication") ||
+			text.includes("unauthorized")
+		);
+	});
+
+	const failure = new Error(`All LLM providers completely exhausted — ${msg}`);
+	if (allAuthFailures) {
+		failure.statusCode = 503;
+		failure.code = "LLM_AUTH_INVALID";
+	}
+	throw failure;
 };
 
 /**

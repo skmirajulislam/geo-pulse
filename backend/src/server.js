@@ -11,23 +11,24 @@ const {
 	closeEventsRepository,
 	isDatabaseEnabled,
 } = require("./db/events.repository");
-const { 
-	connectWeatherRepository, 
-	closeWeatherRepository 
+const {
+	connectWeatherRepository,
+	closeWeatherRepository
 } = require("./db/weather.repository");
 const {
 	connectChatRoomsRepository,
 	closeChatRoomsRepository,
 	isChatDatabaseEnabled,
 } = require("./db/chatRooms.repository");
-const { 
-	connectShipsRepository, 
-	closeShipsRepository 
+const {
+	connectShipsRepository,
+	closeShipsRepository
 } = require("./db/ships.repository");
 const { closeSharedClient } = require("./db/mongoClient");
 const {
 	registerChatSocket,
 	startInactiveRoomCleanup,
+	startPresenceAudit,
 } = require("./socket/chat.socket");
 
 const PORT = process.env.PORT || 5000;
@@ -54,6 +55,7 @@ const io = new Server(server, {
 });
 registerChatSocket(io);
 startInactiveRoomCleanup(io);
+startPresenceAudit(io);
 
 // ---------- DB CONNECT ----------
 (async () => {
@@ -93,7 +95,7 @@ if (PIPELINE_ENABLED) {
 			logger.info("Initial unified pipeline run starting...", "server");
 			await runAllPipelines();
 			logger.info(`Initial pipeline complete. Next scheduled run in ${PIPELINE_INTERVAL_MINUTES} min.`, "server");
-			
+
 			logger.info("Initial Ships tracking pipeline run starting...", "server");
 			const { runShipsPipeline } = require("./jobs/ships.job");
 			await runShipsPipeline();
