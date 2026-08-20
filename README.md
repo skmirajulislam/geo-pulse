@@ -1,9 +1,5 @@
 # World-Monitor (GeoPulse)
 
-![World-Monitor Banner](https://geopulsefront.vercel.app/og-image.png) <!-- Update with actual banner if available -->
-
-**Live Demo:** [https://geopulsefront.vercel.app/](https://geopulsefront.vercel.app/)
-
 World-Monitor (GeoPulse) is an advanced, AI-powered geopolitical intelligence dashboard. It aggregates real-time global news, processes them through Large Language Models (LLMs like Google Gemini API) for sentiment and entity extraction, and provides comprehensive geographic and relationship visualization.
 
 ## 🌟 Key Features
